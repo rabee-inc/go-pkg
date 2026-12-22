@@ -45,7 +45,8 @@ type Header struct {
 	Description string
 }
 
-// Generate は r に登録されたルートから OpenAPI の定義を作る
+// Generate は r に登録されたルートから OpenAPI の定義を作る。
+// 出力するルートが 1 つも無いときと、OpenAPI では区別できないルートがあるときはエラーにする
 func Generate(r rapi.Router, c *Config) (*Document, error) {
 	src := newSource(c.Dir)
 	g := &generator{
@@ -67,7 +68,7 @@ type route struct {
 	*rapi.Endpoint
 	path string
 	// Input のフィールドを、値の入る場所ごとに分けたもの
-	pathParams  map[string]reflect.StructField
+	pathParams  []reflect.StructField
 	queryParams []reflect.StructField
 	headers     []Header
 	bodyFields  []jsonField
@@ -76,7 +77,13 @@ type route struct {
 }
 
 func (g *generator) generate(endpoints []*rapi.Endpoint) (*Document, error) {
-	routes := g.routes(endpoints)
+	routes, err := g.routes(endpoints)
+	if err != nil {
+		return nil, err
+	}
+	if len(routes) == 0 {
+		return nil, fmt.Errorf("openapi: 出力するルートが無い (PathPrefix: %q)。Router は rapi.NewRouter() で作ったものをそのまま渡す", g.config.PathPrefix)
+	}
 	for _, rt := range routes {
 		g.schemas.collectFields(rt.bodyFields, forRequest)
 		for _, f := range rt.queryParams {
@@ -106,7 +113,13 @@ func (g *generator) generate(endpoints []*rapi.Endpoint) (*Document, error) {
 	if err != nil {
 		return nil, err
 	}
+	registered := map[string]string{}
 	for _, rt := range routes {
+		key := rt.Method + " " + rt.path
+		if other, ok := registered[key]; ok {
+			return nil, fmt.Errorf("openapi: %s の %s と %s は、OpenAPI では同じパスになる", rt.Method, other, rt.Path)
+		}
+		registered[key] = rt.Path
 		op, err := g.operation(rt)
 		if err != nil {
 			return nil, err
@@ -131,7 +144,7 @@ func (g *generator) generate(endpoints []*rapi.Endpoint) (*Document, error) {
 	return doc, nil
 }
 
-func (g *generator) routes(endpoints []*rapi.Endpoint) []*route {
+func (g *generator) routes(endpoints []*rapi.Endpoint) ([]*route, error) {
 	prefix := strings.TrimSuffix(g.config.PathPrefix, "/")
 	routes := []*route{}
 	for _, e := range endpoints {
@@ -147,9 +160,16 @@ func (g *generator) routes(endpoints []*rapi.Endpoint) []*route {
 		if rt.handler, rt.hasHandler = parseFuncName(e.HandlerName); rt.hasHandler && filepath.IsAbs(e.HandlerFile) {
 			g.source.dirs[rt.handler.pkgPath] = filepath.Dir(e.HandlerFile)
 		}
+		if rt.hasHandler {
+			wrapper, err := g.source.isWrapper(rt.handler)
+			if err != nil {
+				return nil, err
+			}
+			rt.hasHandler = !wrapper
+		}
 		routes = append(routes, rt)
 	}
-	return routes
+	return routes, nil
 }
 
 // chiParam は {name} と {name:正規表現}
@@ -160,13 +180,12 @@ func hasQueryInput(method string) bool {
 }
 
 func (g *generator) classifyInput(rt *route) {
-	rt.pathParams = map[string]reflect.StructField{}
 	if rt.InputType == nil || rt.InputType.Kind() != reflect.Struct {
 		return
 	}
 	for f := range rt.InputType.Fields() {
-		if name := f.Tag.Get("url"); name != "" {
-			rt.pathParams[name] = f
+		if f.Tag.Get("url") != "" {
+			rt.pathParams = append(rt.pathParams, f)
 		}
 		if h, ok := g.config.AssignHeaders[f.Tag.Get("assign")]; ok {
 			rt.headers = append(rt.headers, h)
@@ -176,7 +195,10 @@ func (g *generator) classifyInput(rt *route) {
 		}
 	}
 	if !hasQueryInput(rt.Method) {
-		rt.bodyFields = slices.DeleteFunc(jsonFields(rt.InputType), func(f jsonField) bool { return !f.tagged })
+		rt.bodyFields = slices.DeleteFunc(jsonFields(rt.InputType), func(f jsonField) bool {
+			// url と assign の値はサーバーが入れるので、JSON で送っても使われない
+			return !f.tagged || f.Tag.Get("url") != "" || f.Tag.Get("assign") != ""
+		})
 	}
 }
 
@@ -271,8 +293,8 @@ func (g *generator) parameters(rt *route) ([]*parameter, error) {
 
 	for _, m := range chiParam.FindAllStringSubmatch(rt.path, -1) {
 		name := m[1]
-		if f, ok := rt.pathParams[name]; ok {
-			if err := add(f, name, "path"); err != nil {
+		if i := slices.IndexFunc(rt.pathParams, func(f reflect.StructField) bool { return f.Tag.Get("url") == name }); i >= 0 {
+			if err := add(rt.pathParams[i], name, "path"); err != nil {
 				return nil, err
 			}
 			continue
@@ -297,10 +319,11 @@ func (g *generator) parameters(rt *route) ([]*parameter, error) {
 }
 
 func (g *generator) requestBody(rt *route) (*requestBody, error) {
+	// 項目の無い struct は、Input を使わないハンドラーの印とみなす
 	if hasQueryInput(rt.Method) || rt.InputType == nil || rt.InputType.Kind() != reflect.Struct || rt.InputType.NumField() == 0 {
 		return nil, nil
 	}
-	// 項目が無くても、Input がある限り空の JSON {} を送る必要がある (parameter.GetJSON は空のボディをエラーにする)
+	// Input に url や assign の項目しか無くても、空の JSON {} を送る必要がある (parameter.GetJSON は空のボディをエラーにする)
 	s, err := g.schemas.object(rt.InputType, rt.bodyFields, forRequest)
 	if err != nil {
 		return nil, err

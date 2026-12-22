@@ -61,8 +61,11 @@ func (h *handlerMethod[I, O]) handleError(ctx context.Context, w http.ResponseWr
 		err = h.BeforeHandleErrorFunc(ctx, w, r, err)
 	}
 	if h.HandleErrorFunc == nil {
-		// 何も書かずに返すと、失敗が 200 の空応答に見える
-		http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+		// BeforeHandleErrorFunc が nil を返したときは、応答まで済ませたとみなす
+		if err != nil {
+			// 何も書かずに返すと、失敗が 200 の空応答に見える
+			http.Error(w, http.StatusText(http.StatusInternalServerError), http.StatusInternalServerError)
+		}
 		return
 	}
 	h.HandleErrorFunc(ctx, w, r, err)

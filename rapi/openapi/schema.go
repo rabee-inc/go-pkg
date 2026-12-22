@@ -278,7 +278,11 @@ func (b *schemaBuilder) object(rt reflect.Type, fields []jsonField, dir directio
 			s.Properties = &orderedMap[*schema]{}
 		}
 		s.Properties.set(f.name, fs)
-		if (dir == forRequest && rules.required) || (dir == forResponse && !f.omitEmpty) {
+		required := !f.omitEmpty
+		if dir == forRequest {
+			required = rules.required
+		}
+		if required && !f.viaPointer {
 			s.Required = append(s.Required, f.name)
 		}
 	}
@@ -380,7 +384,10 @@ type jsonField struct {
 	// フィールドを宣言している struct。埋め込みのときは外側の struct と違う
 	owner  reflect.Type
 	tagged bool
-	depth  int
+	// 外側の struct からの経路。同じ型を 2 つの経路で埋め込んだときの区別に使う
+	path []int
+	// nil になりうる埋め込みの中にあり、JSON に出ないことがある
+	viaPointer bool
 }
 
 // jsonFields は encoding/json と同じ決まり (埋め込みの展開・同名の優先順位) でフィールドを宣言順に返す
@@ -388,8 +395,8 @@ func jsonFields(rt reflect.Type) []jsonField {
 	var all []jsonField
 	visiting := map[reflect.Type]bool{}
 
-	var walk func(rt reflect.Type, depth int)
-	walk = func(rt reflect.Type, depth int) {
+	var walk func(rt reflect.Type, path []int, viaPointer bool)
+	walk = func(rt reflect.Type, path []int, viaPointer bool) {
 		if visiting[rt] {
 			return
 		}
@@ -410,7 +417,7 @@ func jsonFields(rt reflect.Type) []jsonField {
 			}
 			name, options, _ := strings.Cut(tag, ",")
 			if f.Anonymous && name == "" && ft.Kind() == reflect.Struct {
-				walk(ft, depth+1)
+				walk(ft, append(slices.Clone(path), f.Index...), viaPointer || f.Type.Kind() == reflect.Pointer)
 				continue
 			}
 			opts := strings.Split(options, ",")
@@ -421,7 +428,8 @@ func jsonFields(rt reflect.Type) []jsonField {
 				quoted:      slices.Contains(opts, "string"),
 				owner:       rt,
 				tagged:      name != "",
-				depth:       depth,
+				path:        append(slices.Clone(path), f.Index...),
+				viaPointer:  viaPointer,
 			}
 			if name == "" {
 				jf.name = f.Name
@@ -429,14 +437,14 @@ func jsonFields(rt reflect.Type) []jsonField {
 			all = append(all, jf)
 		}
 	}
-	walk(rt, 0)
+	walk(rt, nil, false)
 
 	return slices.DeleteFunc(slices.Clone(all), func(f jsonField) bool {
 		for _, other := range all {
-			if other.name != f.name || (other.owner == f.owner && other.Name == f.Name && other.depth == f.depth) {
+			if other.name != f.name || slices.Equal(other.path, f.path) {
 				continue
 			}
-			if other.depth < f.depth || (other.depth == f.depth && (other.tagged || !f.tagged)) {
+			if len(other.path) < len(f.path) || (len(other.path) == len(f.path) && (other.tagged || !f.tagged)) {
 				return true
 			}
 		}

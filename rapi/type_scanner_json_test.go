@@ -2,6 +2,7 @@ package rapi_test
 
 import (
 	"encoding/json"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -29,6 +30,14 @@ type scannerNode struct {
 	Hidden   string                  `json:"-"`
 	NoTag    string
 	callback func()
+}
+
+type scannerSiblingA struct {
+	X int `json:"x"`
+}
+
+type scannerSiblingB struct {
+	X string `json:"x"`
 }
 
 type scannerCycleA struct {
@@ -78,6 +87,31 @@ func TestTypeScanner_EmbeddedFieldsFollowEncodingJSON(t *testing.T) {
 		if fields["name"] == nil || fields["middle"] == nil {
 			t.Fatalf("多段の埋め込みが展開されていない: %v", fields)
 		}
+	}
+}
+
+// newStruct は、go vet が止めるタグの組み合わせを持つ struct を作る
+func newStruct(fields ...reflect.StructField) any {
+	return reflect.New(reflect.StructOf(fields)).Elem().Interface()
+}
+
+func TestTypeScanner_SiblingCollisionIsDeterministic(t *testing.T) {
+	siblings := newStruct(
+		reflect.StructField{Name: "ScannerSiblingB", Type: reflect.TypeFor[scannerSiblingB](), Anonymous: true},
+		reflect.StructField{Name: "ScannerSiblingA", Type: reflect.TypeFor[scannerSiblingA](), Anonymous: true},
+	)
+	want := scanExport(siblings)["__unnamed__.0"].Fields["x"].Kind
+	for range 50 {
+		if got := scanExport(siblings)["__unnamed__.0"].Fields["x"].Kind; got != want {
+			t.Fatalf("同じ型から違う結果が出た: %s, %s", want, got)
+		}
+	}
+}
+
+func TestTypeScanner_TaggedUnexportedFieldIsKept(t *testing.T) {
+	value := newStruct(reflect.StructField{Name: "hidden", PkgPath: "rapi_test", Type: reflect.TypeFor[string](), Tag: `json:"hidden"`})
+	if scanExport(value)["__unnamed__.0"].Fields["hidden"] == nil {
+		t.Error("タグ付きの非公開フィールドが定義から消えた")
 	}
 }
 

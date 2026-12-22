@@ -130,10 +130,6 @@ func (t *typeScanner) scan(rt reflect.Type, ignoreField bool) *TypeStructure {
 		for field := range rt.Fields() {
 			keyName := ""
 
-			if !field.IsExported() && !field.Anonymous {
-				continue
-			}
-
 			hasSkip := false
 			omitEmpty := false
 			for _, tagName := range t.structTagNames {
@@ -171,7 +167,7 @@ func (t *typeScanner) scan(rt reflect.Type, ignoreField bool) *TypeStructure {
 				}
 
 				// struct tag による命名がなく、 structFieldEnabled が false の場合は、そのフィールドは存在しないものとして扱う
-				if !t.structFieldEnabled {
+				if !t.structFieldEnabled || !field.IsExported() {
 					continue
 				}
 				// tag による命名がない場合は、フィールド名をそのまま使用する
@@ -204,11 +200,13 @@ func (t *typeScanner) formatScannedTypeStructure(ts *TypeStructure) {
 	embedded := ts.InlineEmbeddedFields
 	// 互いに埋め込み合う型で無限に再帰しないよう、展開を始めた時点で外す
 	ts.InlineEmbeddedFields = nil
-	for _, embeddedTs := range embedded {
+	// 埋め込み同士で名前が重なったときに、残る方が実行ごとに変わらないよう順序を決める
+	for _, name := range slices.Sorted(maps.Keys(embedded)) {
+		embeddedTs := embedded[name]
 		// 埋め込み先がさらに埋め込みを持つ場合があるので、先に埋め込み先を展開する
 		t.formatScannedTypeStructure(embeddedTs)
 		for k, v := range embeddedTs.Fields {
-			// 同名のフィールドは encoding/json と同じく外側を優先する
+			// 外側と同名のフィールドは、 encoding/json と同じく外側を優先する
 			if _, ok := ts.Fields[k]; !ok {
 				ts.Fields[k] = v
 			}

@@ -202,6 +202,9 @@ func TestGetEndpoints(t *testing.T) {
 		r.Get("/", newElement(nil))
 		r.Get("/new/", newElement(nil))
 	})
+	r.Route("/slash/", func(r rapi.Router) {
+		r.Get("/x", newElement(nil))
+	})
 
 	var paths []string
 	for _, e := range rapi.GetEndpoints(r) {
@@ -213,8 +216,40 @@ func TestGetEndpoints(t *testing.T) {
 			t.Errorf("%s: HandlerName = %q", e.Path, e.HandlerName)
 		}
 	}
-	if got := strings.Join(paths, ","); got != "/,/items,/items/new/" {
+	if got := strings.Join(paths, ","); got != "/,/items,/items/new/,/slash/x" {
 		t.Errorf("paths = %s", got)
+	}
+}
+
+func TestGetEndpoints_RequiredAuthIsNotWeakenedByOptAuth(t *testing.T) {
+	noop := func(next http.Handler) http.Handler { return next }
+	r := rapi.NewRouter()
+	r.SetAuthMiddleware(noop)
+	r.SetOptAuthMiddleware(noop)
+	r.Auth().OptAuth().Get("/both", newElement(nil))
+	r.OptAuth().Auth().Get("/reverse", newElement(nil))
+	r.OptAuth().Get("/opt", newElement(nil))
+
+	want := map[string]rapi.AuthType{"/both": rapi.AuthRequired, "/reverse": rapi.AuthRequired, "/opt": rapi.AuthOptional}
+	for _, e := range rapi.GetEndpoints(r) {
+		if e.Auth != want[e.Path] {
+			t.Errorf("%s: Auth = %v, want %v", e.Path, e.Auth, want[e.Path])
+		}
+	}
+}
+
+func TestHandlerMethod_BeforeHandleErrorWritesResponse(t *testing.T) {
+	hm := rapi.NewHandlerMethod(func(ctx context.Context, param *routerInput) (*routerOutput, error) {
+		return nil, errors.New("error")
+	})
+	hm.BeforeHandleError(func(ctx context.Context, w http.ResponseWriter, r *http.Request, err error) error {
+		http.Error(w, "handled", http.StatusTeapot)
+		return nil
+	})
+	r := rapi.NewRouter()
+	r.Get("/", hm)
+	if w := request(r, http.MethodGet, "/"); w.Code != http.StatusTeapot || strings.TrimSpace(w.Body.String()) != "handled" {
+		t.Errorf("status = %d, body = %q", w.Code, w.Body.String())
 	}
 }
 

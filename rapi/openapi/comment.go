@@ -6,11 +6,13 @@ import (
 	"go/build"
 	"go/parser"
 	"go/token"
+	"maps"
 	"net/url"
 	"os/exec"
 	"path"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 )
 
@@ -257,7 +259,8 @@ func (p *sourcePackage) resolveType(expr ast.Expr, file *ast.File) (funcRef, boo
 }
 
 // passedMethod は、ハンドラーが呼び出さずに値として渡しているメソッドを返す。
-// 例: return NewEmptyOutputHandlerMethod(h.sTeam.Delete) の h.sTeam.Delete
+// 例: return NewEmptyOutputHandlerMethod(h.sTeam.Delete) の h.sTeam.Delete。
+// 2 つ以上あるときは、どれがルートの処理か決められないので false を返す
 func (s *source) passedMethod(handler funcRef) (funcRef, bool, error) {
 	if handler.receiver == "" {
 		return funcRef{}, false, nil
@@ -280,12 +283,11 @@ func (s *source) passedMethod(handler funcRef) (funcRef, bool, error) {
 	}
 
 	receiverName := f.decl.Recv.List[0].Names[0].Name
-	var found funcRef
-	ok = false
+	found := map[funcRef]bool{}
 	ast.Inspect(f.decl.Body, func(n ast.Node) bool {
 		call, isCall := n.(*ast.CallExpr)
-		if !isCall || ok {
-			return !ok
+		if !isCall {
+			return true
 		}
 		for _, arg := range call.Args {
 			method, isSelector := arg.(*ast.SelectorExpr)
@@ -303,15 +305,62 @@ func (s *source) passedMethod(handler funcRef) (funcRef, bool, error) {
 				if !hasName(sf, field.Sel.Name) {
 					continue
 				}
-				if found, ok = p.resolveType(sf.Type, t.file); ok {
-					found.name = method.Sel.Name
-					return false
+				if ref, ok := p.resolveType(sf.Type, t.file); ok {
+					ref.name = method.Sel.Name
+					found[ref] = true
 				}
 			}
 		}
 		return true
 	})
-	return found, ok, nil
+	refs := slices.Collect(maps.Keys(found))
+	if len(refs) != 1 {
+		return funcRef{}, false, nil
+	}
+	return refs[0], true, nil
+}
+
+// isWrapper は、関数を引数に取る関数なら true を返す。
+// そういう関数は複数のルートで使う共通のラッパーで、コメントはルートの説明ではない
+func (s *source) isWrapper(ref funcRef) (bool, error) {
+	p, err := s.pkg(ref.pkgPath)
+	if err != nil {
+		return false, err
+	}
+	name := ref.name
+	if ref.receiver != "" {
+		name = ref.receiver + "." + ref.name
+	}
+	f, ok := p.funcs[name]
+	if !ok {
+		return false, nil
+	}
+	for _, param := range f.decl.Type.Params.List {
+		if isFunc, err := s.isFuncType(p, param.Type, f.file); isFunc || err != nil {
+			return isFunc, err
+		}
+	}
+	return false, nil
+}
+
+func (s *source) isFuncType(p *sourcePackage, expr ast.Expr, file *ast.File) (bool, error) {
+	if _, ok := expr.(*ast.FuncType); ok {
+		return true, nil
+	}
+	ref, ok := p.resolveType(expr, file)
+	if !ok {
+		return false, nil
+	}
+	declared, err := s.pkg(ref.pkgPath)
+	if err != nil {
+		return false, err
+	}
+	t, ok := declared.types[ref.receiver]
+	if !ok {
+		return false, nil
+	}
+	_, ok = t.expr.(*ast.FuncType)
+	return ok, nil
 }
 
 func hasName(f *ast.Field, name string) bool {

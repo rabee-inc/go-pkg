@@ -110,7 +110,10 @@ func (r *router) OptAuth() Router {
 		panic("rapi: OptAuth() の前に SetOptAuthMiddleware() を呼んでください")
 	}
 	subRouter := r.with(r.root.optAuthMiddlewares...)
-	subRouter.auth = AuthOptional
+	// 必須の認証の内側では、任意の認証を足しても必須のまま
+	if r.auth != AuthRequired {
+		subRouter.auth = AuthOptional
+	}
 	return subRouter
 }
 
