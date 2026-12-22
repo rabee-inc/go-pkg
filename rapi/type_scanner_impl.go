@@ -5,6 +5,7 @@ import (
 	"maps"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 )
 
@@ -52,6 +53,29 @@ func (ts *TypeStructure) getFieldsRemovedStruct() *TypeStructure {
 	return copied
 }
 
+func typeKindOf(rt reflect.Type) string {
+	switch rt.Kind() {
+	case reflect.String:
+		return TypeKindString
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64, reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		return TypeKindInt
+	case reflect.Float32, reflect.Float64:
+		return TypeKindFloat
+	case reflect.Bool:
+		return TypeKindBool
+	case reflect.Map:
+		return TypeKindMap
+	case reflect.Slice, reflect.Array, reflect.Chan:
+		return TypeKindArray
+	case reflect.Struct:
+		return TypeKindStruct
+	case reflect.Interface:
+		return TypeKindAny
+	default:
+		panic(fmt.Sprintf("Invalid type: %s. (%s)", rt.Kind().String(), rt.String()))
+	}
+}
+
 func (t *typeScanner) scan(rt reflect.Type, ignoreField bool) *TypeStructure {
 	if rt == nil {
 		return nil
@@ -62,31 +86,8 @@ func (t *typeScanner) scan(rt reflect.Type, ignoreField bool) *TypeStructure {
 		rt = rt.Elem()
 	}
 
-	var typeKind string
-
-	switch rt.Kind() {
-	case reflect.String:
-		typeKind = TypeKindString
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64, reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		typeKind = TypeKindInt
-	case reflect.Float32, reflect.Float64:
-		typeKind = TypeKindFloat
-	case reflect.Bool:
-		typeKind = TypeKindBool
-	case reflect.Map:
-		typeKind = TypeKindMap
-	case reflect.Slice, reflect.Array, reflect.Chan:
-		typeKind = TypeKindArray
-	case reflect.Struct:
-		typeKind = TypeKindStruct
-	case reflect.Interface:
-		typeKind = TypeKindAny
-	default:
-		panic(fmt.Sprintf("Invalid type: %s. (%s)", rt.Kind().String(), rt.String()))
-	}
-
 	ts := &TypeStructure{
-		Kind: typeKind,
+		Kind: typeKindOf(rt),
 	}
 
 	switch rt.Kind() {
@@ -108,7 +109,7 @@ func (t *typeScanner) scan(rt reflect.Type, ignoreField bool) *TypeStructure {
 		name := rt.Name()
 
 		if name == "" {
-			name = "__unnamed__." + string(rune(t.unnamedCount))
+			name = "__unnamed__." + strconv.Itoa(t.unnamedCount)
 			t.unnamedCount++
 		} else {
 			name = rt.String()
@@ -128,6 +129,10 @@ func (t *typeScanner) scan(rt reflect.Type, ignoreField bool) *TypeStructure {
 		t.types[name] = ts
 		for field := range rt.Fields() {
 			keyName := ""
+
+			if !field.IsExported() && !field.Anonymous {
+				continue
+			}
 
 			hasSkip := false
 			omitEmpty := false
@@ -196,8 +201,18 @@ func (t *typeScanner) scan(rt reflect.Type, ignoreField bool) *TypeStructure {
 }
 
 func (t *typeScanner) formatScannedTypeStructure(ts *TypeStructure) {
-	for _, embeddedTs := range ts.InlineEmbeddedFields {
-		maps.Copy(ts.Fields, embeddedTs.Fields)
+	embedded := ts.InlineEmbeddedFields
+	// 互いに埋め込み合う型で無限に再帰しないよう、展開を始めた時点で外す
+	ts.InlineEmbeddedFields = nil
+	for _, embeddedTs := range embedded {
+		// 埋め込み先がさらに埋め込みを持つ場合があるので、先に埋め込み先を展開する
+		t.formatScannedTypeStructure(embeddedTs)
+		for k, v := range embeddedTs.Fields {
+			// 同名のフィールドは encoding/json と同じく外側を優先する
+			if _, ok := ts.Fields[k]; !ok {
+				ts.Fields[k] = v
+			}
+		}
 	}
 
 	for _, field := range ts.Fields {
@@ -206,13 +221,10 @@ func (t *typeScanner) formatScannedTypeStructure(ts *TypeStructure) {
 }
 
 func (t *typeScanner) Export() map[string]*TypeStructure {
-	// types をコピーして返す
-	types := map[string]*TypeStructure{}
-	for k, v := range t.types {
+	for _, v := range t.types {
 		t.formatScannedTypeStructure(v)
-		types[k] = v
 	}
-	return types
+	return maps.Clone(t.types)
 }
 
 func (t *typeScanner) ScanUnion(values []any) *UnionStructure {
@@ -225,14 +237,9 @@ func (t *typeScanner) ScanUnion(values []any) *UnionStructure {
 		return nil
 	}
 
-	var kind string
-	switch rt.Kind() {
-	case reflect.String:
-		kind = TypeKindString
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64, reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
-		kind = TypeKindInt
-	case reflect.Float32, reflect.Float64:
-		kind = TypeKindFloat
+	kind := typeKindOf(rt)
+	switch kind {
+	case TypeKindString, TypeKindInt, TypeKindFloat:
 	default:
 		panic(fmt.Sprintf("Invalid type: %s. (%s)", rt.Kind().String(), rt.String()))
 	}
@@ -249,8 +256,5 @@ func (t *typeScanner) ScanUnion(values []any) *UnionStructure {
 }
 
 func (t *typeScanner) ExportUnion() map[string]*UnionStructure {
-	// unions をコピーして返す
-	unions := map[string]*UnionStructure{}
-	maps.Copy(unions, t.unions)
-	return unions
+	return maps.Clone(t.unions)
 }
